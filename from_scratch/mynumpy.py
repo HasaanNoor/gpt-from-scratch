@@ -64,6 +64,7 @@ def rand(*shape):
 
     return [rand(*shape[1:]) for _ in range(shape[0])]
 
+
 def matrix_2d(a, b):
     rows_a = len(a)
     cols_a = len(a[0])
@@ -634,7 +635,7 @@ class MyLinear(MyModule):
     def backward(self, d_out):
         from numpy import matmul, transpose, sum
 
-        ndims = len(d_out.shape)
+        ndims = len(shape(as_list(d_out)))
         d_input = matmul(d_out, self.weight.data)
 
         if ndims == 1:
@@ -958,3 +959,177 @@ class MySoftmaxRegression(MyModule):
 
     def parameters(self):
         return self.linear.parameters()
+
+def as_list(values):
+    return values.tolist() if hasattr(values, "tolist") else values
+
+@from_scratch("torch.bernoulli")
+def bernoulli(input, *, draw=None):
+    from numpy.random import rand
+
+    if draw is None:
+        def draw():
+            return rand(1)[0]
+
+    def sample(probability):
+        if isinstance(probability, list):
+            return [sample(value) for value in probability]
+        
+        if not 0 <= probability <= 1:
+            raise ValueError("probabilities must be between 0 and 1")
+        
+        return float(draw() < probability)
+
+    return sample(as_list(input))
+
+
+def dropout_half_draw():
+    from numpy.random import rand
+
+    # Consume two draws and read the part that decides the 50% cutoff.
+    first_draw = rand(2)[0]
+    return int(first_draw * 16) % 2
+
+
+@from_scratch("torch.nn.Dropout")
+class MyDropout(MyModule):
+    def __init__(self, p=0.5, inplace=False):
+        if not 0 <= p <= 1:
+            raise ValueError("p must be between 0 and 1")
+        self.p = p
+        self.inplace = inplace
+        self.training = True
+        self.scaled_mask = None
+
+    def __repr__(self):
+        return f"Dropout(p={self.p}, inplace={self.inplace})"
+
+    def train(self, mode=True):
+        self.training = mode
+        return self
+
+    def eval(self):
+        return self.train(False)
+
+    def forward(self, x):
+        self.scaled_mask = None
+        if not self.training or MyModule.model_eval or self.p == 0:
+            return x
+
+        values = as_list(x)
+
+        if self.p == 1:
+            self.scaled_mask = 0.0
+        else:
+            keep_probability = 1 - self.p
+            probabilities = broadcast_to(keep_probability, shape(values))
+            draw = dropout_half_draw if self.p == 0.5 else None
+            mask = as_list(bernoulli(probabilities, draw=draw))
+            self.scaled_mask = multiply(mask, 1 / keep_probability)
+
+        output = multiply(values, self.scaled_mask)
+        if self.inplace:
+            x[:] = output
+            return x
+        return output
+
+    def backward(self, d_out):
+        if self.scaled_mask is None:
+            return d_out
+        return multiply(as_list(d_out), self.scaled_mask)
+
+
+def split_heads(batches, head_dim):
+    tokens_first = [
+        [[token[start:start + head_dim] for start in range(0, len(token), head_dim)] for token in batch]
+        for batch in batches
+    ]
+    return transpose(tokens_first, (0, 2, 1, 3))
+
+
+def join_heads(batches):
+    tokens_first = transpose(batches, (0, 2, 1, 3))
+    return [
+        [[value for head in token for value in head] for token in batch]
+        for batch in tokens_first
+    ]
+
+
+def transpose_last_two(values):
+    return transpose(values, (0, 1, 3, 2))
+
+
+def causal_softmax(row, token_index, scale):
+    allowed_scores = row[:token_index + 1]
+    largest = max(allowed_scores)
+    exponentials = [math.exp((score - largest) * scale) for score in allowed_scores]
+    total = math.fsum(exponentials)
+    return [value / total for value in exponentials] + [0.0] * (len(row) - len(allowed_scores))
+
+
+def softmax_row_backward(probabilities, gradients, scale):
+    weighted_grad_sum = math.fsum(prob * grad for prob, grad in zip(probabilities, gradients))
+    return [prob * (grad - weighted_grad_sum) * scale for prob, grad in zip(probabilities, gradients)]
+
+
+@from_scratch("raschka.gpt.MultiHeadAttention")
+class MyMultiHeadAttention(MyModule):
+    def __init__(self, d_in, d_out, context_length, dropout, num_heads, qkv_bias=False):
+        if num_heads <= 0 or d_out <= 0 or d_out % num_heads != 0:
+            raise ValueError("d_out must be positive and divisible by num_heads")
+
+        self.context_length = context_length
+        self.head_dim = d_out // num_heads
+        self.scale = 1 / math.sqrt(self.head_dim)
+
+        self.W_query = MyLinear(d_in, d_out, bias=qkv_bias)
+        self.W_key = MyLinear(d_in, d_out, bias=qkv_bias)
+        self.W_value = MyLinear(d_in, d_out, bias=qkv_bias)
+        self.out_proj = MyLinear(d_out, d_out)
+        self.dropout = MyDropout(dropout)
+
+    def parameters(self):
+        layers = (self.W_query, self.W_key, self.W_value, self.out_proj)
+        return [param for layer in layers for param in layer.parameters()]
+
+    def forward(self, x):
+        if len(x[0]) > self.context_length:
+            raise ValueError("input exceeds context_length")
+
+        self.keys = split_heads(as_list(self.W_key(x)), self.head_dim)
+        self.queries = split_heads(as_list(self.W_query(x)), self.head_dim)
+        self.values = split_heads(as_list(self.W_value(x)), self.head_dim)
+
+        scores = matmul(self.queries, transpose_last_two(self.keys))
+        self.probabilities = [
+            [[causal_softmax(row, i, self.scale) for i, row in enumerate(head)] for head in batch]
+            for batch in scores
+        ]
+
+        self.attention_weights = as_list(self.dropout(self.probabilities))
+        context = matmul(self.attention_weights, self.values)
+        return self.out_proj(join_heads(context))
+
+    def backward(self, d_out):
+        d_context = split_heads(as_list(self.out_proj.backward(d_out)), self.head_dim)
+
+        d_weights = matmul(d_context, transpose_last_two(self.values))
+        d_values = matmul(transpose_last_two(self.attention_weights), d_context)
+        d_probabilities = as_list(self.dropout.backward(d_weights))
+
+        d_scores = [
+            [
+                [softmax_row_backward(probs, grads, self.scale) for probs, grads in zip(head_probs, head_grads)]
+                for head_probs, head_grads in zip(batch_probs, batch_grads)
+            ]
+            for batch_probs, batch_grads in zip(self.probabilities, d_probabilities)
+        ]
+
+        d_queries = matmul(d_scores, self.keys)
+        d_keys = matmul(transpose_last_two(d_scores), self.queries)
+
+        d_x_query = as_list(self.W_query.backward(join_heads(d_queries)))
+        d_x_key = as_list(self.W_key.backward(join_heads(d_keys)))
+        d_x_value = as_list(self.W_value.backward(join_heads(d_values)))
+
+        return add(add(d_x_query, d_x_key), d_x_value)

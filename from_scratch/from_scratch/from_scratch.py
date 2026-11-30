@@ -6,7 +6,6 @@
 import ast
 import copy
 import importlib
-import json
 import math
 import os
 import sys
@@ -14,6 +13,8 @@ import textwrap
 import traceback
 from contextlib import contextmanager
 from datetime import datetime
+import matplotlib
+import matplotlib.pyplot
 
 import tiktoken
 from matplotlib.container import BarContainer
@@ -47,16 +48,6 @@ ALLOWED = (
     'builtins', 'math', 'random', 'tiktoken', 'from_scratch.from_scratch', 'from_scratch.LockedArray',
     'numpy.random.poisson', 'torch.utils.data.Dataset', 'numpy.dtype', 'torch.manual_seed', 'matplotlib'
 )
-
-TESTS_FILE = 'tests_file.json'
-
-try:
-    with open(TESTS_FILE, 'r') as f:
-        TESTS = json.load(f)
-except FileNotFoundError:
-    TESTS = []
-
-print('TESTS:', TESTS)
 
 def is_allowed(name):
     tokens = name.split('.')
@@ -285,7 +276,7 @@ def mpl_patches():
     def my_imshow(x, *args, **kwargs):
         return x
 
-    def my_plot(x, y=None, **kwargs):
+    def my_plot(x, y=None, *args, **kwargs):
         if y is None:
             return x
         else:
@@ -429,9 +420,9 @@ def get_user_patches(member):
 
 _test_stack = []
 @contextmanager
-def under_test(test_member_path):
+def under_test(member_path):
     global _test_stack
-    _test_stack.append(test_member_path)
+    _test_stack.append(member_path)
     print(f'test_stack: {_test_stack}')
     try:
         yield []
@@ -462,9 +453,6 @@ def from_scratch(path):
                 _, called_in_doctest = get_custom_doctests(current_test_member)
             except KeyError:
                 called_in_doctest = ()
-
-            if member.__target_path__ == 'raschka.gpt.DataLoader.__next__':
-                pass
 
             with mock_patches(get_user_patches(member)):
                 if is_subpath(current_test_member, member.__target_path__):
@@ -699,8 +687,6 @@ class LockedArray(numpy.ndarray):
     ]
 
     def __new__(cls, input_array, *args, **kwargs):
-        if isinstance(input_array, LockedArray):
-            pass
         return numpy.asarray(input_array, *args, **kwargs).view(cls)
 
     def __array_finalize__(self, obj):
@@ -892,6 +878,8 @@ def get_source_calls(member_path):
             if isinstance(node.func, ast.Name):
                 if node.func.id in search_scope:
                     obj = search_scope[node.func.id]
+                    if inspect.isbuiltin(obj):
+                        continue
                     dependency_module_name = get_module_name(inspect.getmodule(obj))
                     dependency_path = get_shorter_member_path(get_member(f'{dependency_module_name}.{obj.__name__}'))
                     # ignore builtins and bootstrap functions. Do not recurse (could be handled by caching test results.)
@@ -965,20 +953,11 @@ def unwrap(f):
         f = f.__wrapped__
     return f
 
-payloads = None
-class_payloads = None
-
-
 def pytest_generate_tests(metafunc):
     """
     Gather all functions defined in all python files excluding from_scratch.py
     """
     print('Gathering tests')
-    # if 'FROM_SCRATCH_TESTS' in os.environ:
-        # TESTS.clear()
-        # TESTS.extend(json.loads(os.environ['FROM_SCRATCH_TESTS']))
-        # print(f'Found FROM_SCRATCH_TESTS environment variable: {TESTS}')
-
     if "test_member_path" in metafunc.fixturenames:
         # find all imports in user files
         all_imports = []
@@ -1060,8 +1039,41 @@ def pytest_generate_tests(metafunc):
             except:
                 print(f'Failed torch.{target}')
 
-        names = sorted(TESTS or list(set(all_imports + names)))
-        metafunc.parametrize("test_member_path", names, ids=names)
+        args = metafunc.config.invocation_params.args
+        stage = None
+        weight = 1
+        test_names = []
+        tests = []
+        for arg in args:
+            if arg.startswith('--test='):
+                test_name = arg.split('=')[1]
+                test_names.append(test_name)
+                marks = [pytest.mark.weight(weight)]
+                if stage is not None:
+                    marks.append(pytest.mark.stage(stage))
+                tests.append(pytest.param(test_name, marks=marks, id=test_name))
+            elif arg.startswith('--weight='):
+                weight_str = arg.split('=')[1]
+                for t in [int, float]:
+                    try:
+                        weight = t(weight_str)
+                        break
+                    except ValueError:
+                        continue
+                else:
+                    raise ValueError(f'weight "{weight_str}" is not an int or float')
+            elif arg.startswith('--stage='):
+                stage = arg.split('=')[1]
+
+        if len(tests) > 0:
+            ids = test_names
+            names = tests
+        else:
+            ids = sorted(list(set(names + all_imports)))
+            names = ids
+
+        metafunc.parametrize("test_member_path", names, ids=ids)
+
 
 @contextmanager
 def mock_patches(patches=()):
@@ -1101,6 +1113,8 @@ def check_result(source, correct, student, want=''):
     s = f'\n>>> {source}'
     s += f'Expected:\n{repr(correct)}\n'
     s += f'Got:\n{repr(student)}\n'
+    if source == 'list(iter(dataloader))\n':
+        pass
     try:
         expecting_exception = 'Error' in want
         m = matches(student, correct, expecting_exception=expecting_exception)
@@ -1200,13 +1214,14 @@ def run_examples(examples, name=None, shuffle=False):
     }
     student_globs = deep_copy(globs)
     s = '\n\n'
-    if name == 'raschka.gpt_train.train_model_simple':
-        pass
 
     student_patches = get_library_to_student_patches(name)  #  + ndarray_patches()
 
+    if name == 'raschka.gpt_train.train_model_simple':
+        pass
+
     nontrivial = 0
-    seed_ = seed()
+    seed_ = 1  # seed()
     for example in examples:
         source = example.source
         want = example.want
@@ -1227,6 +1242,8 @@ def run_examples(examples, name=None, shuffle=False):
         modified_globs = get_modified(student_globs, old_globs)
         for k in modified_globs:
             modified_source = f'{k}\n'
+            if k == 'train_losses':
+                pass
             seed(seed_)
             student = run_example(modified_source, student_globs,
                                   patches=student_patches)  # ignore globals updated by student code.
@@ -1350,6 +1367,10 @@ def matches(actual, expected, expecting_exception=False):
         except RuntimeError:
             pass
 
+    if isinstance(actual, (torch.Tensor, numpy.ndarray)) or isinstance(expected, (torch.Tensor, numpy.ndarray)):
+        expected = (expected,)
+        actual = (actual,)
+
     actual = actual if isinstance(actual, (tuple, list)) else (actual,)
     expected = expected if isinstance(expected, (tuple, list)) else (expected,)
     results = []
@@ -1421,42 +1442,43 @@ def within_class(member_path):
     return get_member(member_path, return_class=True) is not None
 
 def is_student_member(member_path):
-    return member_path.split('.')[0] + '.py' in [x.lower() for x in os.listdir()]
+    return member_path.split('.')[0] + '.py' in os.listdir()
 
 def is_class(member_path):
     return inspect.isclass(inspect.unwrap(get_member(member_path)))
 
 @memoize
-def check_member(test_member_path):
-    print(f'Checking member {test_member_path}')
-    # if test_member_path == 'torch.nn.BCELoss':
-    #     pass
-    if not is_allowed(test_member_path) and not is_dtype(test_member_path):
+def check_member(member_path):
+    print(f'Checking member {member_path}')
+    if member_path == 'raschka.gpt_train.main':
+        pass
+
+    if not is_allowed(member_path) and not is_dtype(member_path):
         # check that it has a target implementation.
-        target_path = get_target(test_member_path)
+        target_path = get_target(member_path)
         if is_student_member(target_path):
             # if it's not a student member, don't test it.
             test_member_dependencies = get_member_dependencies(target_path)
-            print(test_member_path, 'depends on:', test_member_dependencies)
+            print(member_path, 'depends on:', test_member_dependencies)
 
             for dependency in test_member_dependencies:
                 test_member(dependency)
 
-            if within_class(test_member_path):
-                return f'{test_member_path} is a method without doctests.\n'
-            elif is_student_member(test_member_path):
-                return f'{test_member_path} is a student member without doctests.\n'
-            elif is_class(test_member_path) and test_member_path.startswith('torch.'):
-                doc_string, _ = get_custom_doctests(test_member_path)
+            if within_class(member_path):
+                return f'{member_path} is a method without doctests.\n'
+            elif is_student_member(member_path):
+                return f'{member_path} is a student member without doctests.\n'
+            elif is_class(member_path) and member_path.startswith('torch.'):
+                doc_string, _ = get_custom_doctests(member_path)
                 doc_test = doctest.DocTestParser().get_doctest(doc_string, {}, 'example_test', None, 0)
-                return run_doctests(test_member_path, doc_test)
+                return run_doctests(member_path, doc_test)
             else:
                 try:
                     # if zero doctests or all doctests are trivial raises assertion error
-                    doc_string = get_doctests(test_member_path)
+                    doc_string = get_doctests(member_path)
                     doc_test = doctest.DocTestParser().get_doctest(doc_string, {}, 'example_test', None, 0)
-                    s = run_doctests(test_member_path, doc_test)
-                    s += run_doctests(test_member_path, doc_test, shuffle=True)
+                    s = run_doctests(member_path, doc_test)
+                    s += run_doctests(member_path, doc_test, shuffle=True)
                     return s
                 except AssertionError as e:
                     if '*** Trivial Success ***' in str(e):
@@ -1465,24 +1487,22 @@ def check_member(test_member_path):
                         s = f'doctest raised exception: {repr(e)}, running custom doctests.\n'
 
                     try:
-                        doc_string, _ = get_custom_doctests(test_member_path)
+                        doc_string, _ = get_custom_doctests(member_path)
                     except KeyError:
                         # If the custom tests don't exist raise the original error.
                         raise e
                     doc_test = doctest.DocTestParser().get_doctest(doc_string, {}, 'example_test', None, 0)
-                    return s + run_doctests(test_member_path, doc_test)
+                    return s + run_doctests(member_path, doc_test)
 
         else:
             raise AssertionError(f'{target_path} is not a student member and is not allowed.')
     else:
-        return f'{test_member_path} is allowed.\n'
+        return f'{member_path} is allowed.\n'
 
 def test_member(test_member_path):
     # TODO: make sure no imports outside function calls.
     # TODO: mock all ndarray methods except those associated with passed tests
     print(f'\n<Testing {test_member_path}>')
-    if test_member_path == 'raschka.gpt_train.generate_and_print_sample':
-        pass
     with under_test(test_member_path):
         check_member(test_member_path)
     print(f'\n</Testing {test_member_path}>')

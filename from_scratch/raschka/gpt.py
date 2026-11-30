@@ -131,7 +131,7 @@ def create_dataloader_v1(txt, batch_size=4, max_length=256,
     ... "The height of his glory"--that was what the women called it. I can hear Mrs. Gideon Thwing--his last Chicago sitter--deploring his unaccountable abdication. "Of course it's going to send the value of my picture 'way up; but I don't think of that, Mr. Rickham--the loss to Arrt is all I think of." The word, on Mrs. Thwing's lips, multiplied its _rs_ as though they were reflected in an endless vista of mirrors. And it was not only the Mrs. Thwings who mourned. Had not the exquisite Hermia Croft, at the last Grafton Gallery show, stopped me before Gisburn's "Moon-dancers" to say, with tears in her eyes: "We shall not look upon its like again"?
     ...
     ... '''
-    >>> dataloader = raschka.gpt.create_dataloader_v1(text, batch_size=2, max_length=5, stride=5)
+    >>> dataloader = raschka.gpt.create_dataloader_v1(text, batch_size=2, max_length=5, stride=5, shuffle=True)
     >>> len(dataloader)
     >>> list(dataloader)
     """
@@ -141,9 +141,15 @@ def create_dataloader_v1(txt, batch_size=4, max_length=256,
     # Create dataset
     dataset = GPTDatasetV1(txt, tokenizer, max_length, stride)
 
+    sampler = None
+    generator = torch.Generator()
+    if shuffle:
+        sampler = torch.utils.data.RandomSampler(dataset, generator=torch.default_generator)
+        shuffle = None
+
     # Create dataloader
     dataloader = DataLoader(
-        dataset, batch_size=batch_size, shuffle=shuffle, drop_last=drop_last, num_workers=num_workers, generator=torch.default_generator)
+        dataset, batch_size=batch_size, shuffle=shuffle, drop_last=drop_last, num_workers=num_workers, generator=generator, sampler=sampler)
 
     return dataloader
 

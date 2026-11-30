@@ -101,7 +101,6 @@ def check_torch_optim_optimizer():
     return docstring, dependent_members
 
 def check_torch_optim_sgd():
-    # TODO: add more tests for different hyperparameters
     docstring = textwrap.dedent("""\
     >>> data = torch.randn(5, 3)
     >>> grad = torch.randn(5, 3)
@@ -162,7 +161,29 @@ def check_torch_nn_crossentropyloss():
     return docstring, dependent_members
 
 def check_torch_nn_dropout():
+    """\
+    >>> module = {module}
+    >>> module
+    >>> input = {input}
+    >>> input.requires_grad_()
+    >>> list(module.parameters())
+    >>> output = module(input)
+    >>> d_out = torch.randn(output.size())
+    >>> if hasattr(module, '__target_path__'):
+    ...     d_in = module.backward(d_out)
+    ... else:
+    ...     (d_out * output).sum().backward()
+    ...     d_in = input.grad
+    >>> d_in
+    >>> [p.grad for p in module.parameters()]
+    """
+
     docstring = MODULE_DOCTEST.format(module='nn.Dropout(0.5)', input='torch.randn(2, 5, 3)')
+    # Add test for evaluation mode.
+    docstring += textwrap.dedent("""\
+    >>> module.eval()
+    >>> output = module(input)    
+    """)
     dependent_members = ()
     return docstring, dependent_members
 
@@ -214,9 +235,18 @@ def check_torch_utils_data_dataloader():
     ...
     ... '''
     >>> dataset = raschka.gpt.GPTDatasetV1(txt, tokenizer, 8, 8)
-    >>> dataloader = torch.utils.data.DataLoader(
-    ...     dataset, batch_size=2, shuffle=True, drop_last=True, num_workers=0, generator=torch.default_generator)
-    >>> list(iter(dataloader))
+    >>> m = torch.utils.data.DataLoader(dataset)
+    >>> if hasattr(m, '__target_path__'):
+    ...     dataloader = torch.utils.data.DataLoader(
+    ...         dataset, batch_size=2, drop_last=True, shuffle=True)
+    ... else:     
+    ...     dataloader = torch.utils.data.DataLoader(
+    ...         dataset, batch_size=2, drop_last=True, 
+    ...         # shuffle=True,
+    ...         sampler=torch.utils.data.RandomSampler(dataset, generator=torch.default_generator), 
+    ...         generator=torch.Generator()
+    ...     )
+    >>> list(dataloader)
     """)
     dependent_members = ()
     return docstring, dependent_members

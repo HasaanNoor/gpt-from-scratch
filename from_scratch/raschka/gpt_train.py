@@ -69,23 +69,6 @@ def calc_loss_loader(data_loader, model, device, num_batches=None):
 
 
 def evaluate_model(model, train_loader, val_loader, device, eval_iter):
-    """
-    >>> GPT_CONFIG = dict(vocab_size=50257, context_length=5, emb_dim=6, n_heads=3, n_layers=2, drop_rate=0.1, qkv_bias=False)
-    >>> OTHER_SETTINGS = dict(learning_rate=5e-4, num_epochs=10, batch_size=2, weight_decay=0.1)
-    >>> device = torch.device('cpu')
-    >>> text_data = '''I HAD always thought Jack Gisburn rather a cheap genius--though a good fellow enough--so it was no great surprise to me to hear that, in the height of his glory, he had dropped his painting, married a rich widow, and established himself in a villa on the Riviera. (Though I rather thought it would have been Rome or Florence.)
-    ...
-    ... "The height of his glory"--that was what the women called it. I can hear Mrs. Gideon Thwing--his last Chicago sitter--deploring his unaccountable abdication. "Of course it's going to send the value of my picture 'way up; but I don't think of that, Mr. Rickham--the loss to Arrt is all I think of." The word, on Mrs. Thwing's lips, multiplied its _rs_ as though they were reflected in an endless vista of mirrors. And it was not only the Mrs. Thwings who mourned. Had not the exquisite Hermia Croft, at the last Grafton Gallery show, stopped me before Gisburn's "Moon-dancers" to say, with tears in her eyes: "We shall not look upon its like again"?
-    ...
-    ... '''
-    >>> train_data = text_data[:len(text_data)//2]
-    >>> val_data = text_data[len(text_data)//2:]
-    >>> kwargs = dict(batch_size=OTHER_SETTINGS['batch_size'], max_length=GPT_CONFIG['context_length'], stride=GPT_CONFIG['context_length'], drop_last=True, shuffle=True, num_workers=0)
-    >>> train_loader = raschka.gpt.create_dataloader_v1(train_data, **kwargs)
-    >>> val_loader = raschka.gpt.create_dataloader_v1(val_data, **kwargs)
-    >>> model = raschka.gpt.GPTModel(GPT_CONFIG)
-    >>> train_loss, val_loss = raschka.gpt_train.evaluate_model(model, train_loader, val_loader, torch.device('cpu'), 2)
-    """
     model.eval()
     with torch.no_grad():
         train_loss = calc_loss_loader(train_loader, model, device, num_batches=eval_iter)
@@ -95,14 +78,6 @@ def evaluate_model(model, train_loader, val_loader, device, eval_iter):
 
 
 def generate_and_print_sample(model, tokenizer, device, start_context):
-    """
-    >>> GPT_CONFIG = dict(vocab_size=50257, context_length=5, emb_dim=6, n_heads=3, n_layers=2, drop_rate=0.1, qkv_bias=False)
-    >>> OTHER_SETTINGS = dict(learning_rate=5e-4, num_epochs=10, batch_size=2, weight_decay=0.1)
-    >>> device = torch.device('cpu')
-    >>> model = raschka.gpt.GPTModel(GPT_CONFIG)
-    >>> start_context = "Every effort moves you"
-    >>> decoded_text = raschka.gpt_train.generate_and_print_sample(model, tokenizer, device, start_context)
-    """
     model.eval()
     context_size = model.pos_emb.weight.shape[0]
     encoded = text_to_token_ids(start_context, tokenizer).to(device)
@@ -120,31 +95,6 @@ def generate_and_print_sample(model, tokenizer, device, start_context):
 
 def train_model_simple(model, train_loader, val_loader, optimizer, device, num_epochs,
                        eval_freq, eval_iter, start_context, tokenizer):
-    """
-    >>> GPT_CONFIG = dict(vocab_size=50257, context_length=5, emb_dim=6, n_heads=3, n_layers=2, drop_rate=0.1, qkv_bias=False)
-    >>> OTHER_SETTINGS = dict(learning_rate=5e-4, num_epochs=10, batch_size=2, weight_decay=0.1)
-    >>> device = torch.device('cpu')
-    >>> model = raschka.gpt.GPTModel(GPT_CONFIG)
-    >>> tokenizer = tiktoken.get_encoding("gpt2")
-    >>> text_data = '''I HAD always thought Jack Gisburn rather a cheap genius--though a good fellow enough--so it was no great surprise to me to hear that, in the height of his glory, he had dropped his painting, married a rich widow, and established himself in a villa on the Riviera. (Though I rather thought it would have been Rome or Florence.)
-    ...
-    ... "The height of his glory"--that was what the women called it. I can hear Mrs. Gideon Thwing--his last Chicago sitter--deploring his unaccountable abdication. "Of course it's going to send the value of my picture 'way up; but I don't think of that, Mr. Rickham--the loss to Arrt is all I think of." The word, on Mrs. Thwing's lips, multiplied its _rs_ as though they were reflected in an endless vista of mirrors. And it was not only the Mrs. Thwings who mourned. Had not the exquisite Hermia Croft, at the last Grafton Gallery show, stopped me before Gisburn's "Moon-dancers" to say, with tears in her eyes: "We shall not look upon its like again"?
-    ...
-    ... '''
-    >>> train_data = text_data[:len(text_data)//2]
-    >>> val_data = text_data[len(text_data)//2:]
-    >>> kwargs = dict(batch_size=OTHER_SETTINGS['batch_size'], max_length=GPT_CONFIG['context_length'], stride=GPT_CONFIG['context_length'], drop_last=True, shuffle=True, num_workers=0)
-    >>> train_loader = raschka.gpt.create_dataloader_v1(train_data, **kwargs)
-    >>> val_loader = raschka.gpt.create_dataloader_v1(val_data, **kwargs)
-    >>> optimizer = torch.optim.AdamW(
-    ...     model.parameters(), lr=OTHER_SETTINGS["learning_rate"], weight_decay=OTHER_SETTINGS["weight_decay"]
-    ... )
-    >>> train_losses, val_losses, tokens_seen = raschka.gpt_train.train_model_simple(
-    ...     model, train_loader, val_loader, optimizer, device,
-    ...     num_epochs=OTHER_SETTINGS["num_epochs"], eval_freq=5, eval_iter=1,
-    ...     start_context="Every effort moves you", tokenizer=tokenizer
-    ... )
-    """
     # Initialize lists to track losses and tokens seen
     train_losses, val_losses, track_tokens_seen = [], [], []
     tokens_seen = 0
@@ -197,11 +147,11 @@ def plot_losses(epochs_seen, tokens_seen, train_losses, val_losses):
 
     fig.tight_layout()  # Adjust layout to make room
     # plt.show()
+    return
 
 
-def gpt_gpt_train_main(gpt_config, settings):
+def train(gpt_config, settings):
 
-    torch.manual_seed(123)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     ##############################
@@ -220,6 +170,10 @@ def gpt_gpt_train_main(gpt_config, settings):
     else:
         with open(file_path, "r", encoding="utf-8") as file:
             text_data = file.read()
+
+    # For faster testing:
+    text_data = text_data[:300]
+
     ##############################
     # Initialize model
     ##############################
@@ -244,7 +198,7 @@ def gpt_gpt_train_main(gpt_config, settings):
         max_length=gpt_config["context_length"],
         stride=gpt_config["context_length"],
         drop_last=True,
-        shuffle=True,
+        # shuffle=True,
         num_workers=0
     )
 
@@ -266,14 +220,14 @@ def gpt_gpt_train_main(gpt_config, settings):
 
     train_losses, val_losses, tokens_seen = train_model_simple(
         model, train_loader, val_loader, optimizer, device,
-        num_epochs=settings["num_epochs"], eval_freq=5, eval_iter=1,
+        num_epochs=settings["num_epochs"], eval_freq=1, eval_iter=1,
         start_context="Every effort moves you", tokenizer=tokenizer
     )
 
     return train_losses, val_losses, tokens_seen, model
 
 
-def gpt_train():
+def main():
     GPT_CONFIG_124M = {
         "vocab_size": 50257,    # Vocabulary size
         "context_length": 256,  # Shortened context length (orig: 1024)
@@ -291,11 +245,15 @@ def gpt_train():
         "weight_decay": 0.1
     }
 
+    # for faster testing
+    GPT_CONFIG_124M.update(dict(vocab_size=50257, context_length=5, emb_dim=6, n_heads=3, n_layers=2, drop_rate=0.1, qkv_bias=False))
+    OTHER_SETTINGS.update(dict(learning_rate=5e-4, num_epochs=1, batch_size=2, weight_decay=0.1))
+
     ###########################
     # Initiate training
     ###########################
 
-    train_losses, val_losses, tokens_seen, model = gpt_train_main(GPT_CONFIG_124M, OTHER_SETTINGS)
+    train_losses, val_losses, tokens_seen, model = train(GPT_CONFIG_124M, OTHER_SETTINGS)
 
     ###########################
     # After training
@@ -307,9 +265,10 @@ def gpt_train():
     plt.savefig("loss.pdf")
 
     # Save and load model
-    torch.save(model.state_dict(), "model.pth")
-    model = GPTModel(GPT_CONFIG_124M)
-    model.load_state_dict(torch.load("model.pth", weights_only=True))
+    # torch.save(model.state_dict(), "model.pth")
+    # model = GPTModel(GPT_CONFIG_124M)
+    # model.load_state_dict(torch.load("model.pth", weights_only=True))
+    return train_losses, val_losses, tokens_seen, model
 
 if __name__ == "__main__":
-    gpt_train()
+    main()

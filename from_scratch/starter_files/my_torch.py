@@ -76,6 +76,8 @@ class MyParameter:
         self.requires_grad = requires_grad
 
     def __getattr__(self, name):
+        # if name == 'grad':
+        #     return self.grad
         return getattr(self.data, name)
 
     def __getitem__(self, item):

@@ -922,7 +922,7 @@ class MyAdamW(MyOptimizer):
             param.data = param.data * (1 - self.lr * self.weight_decay)
             self.step_counts[i] += 1
             self.grad_avgs[i] = self.grad_decay * self.grad_avgs[i] + (1 - self.grad_decay) * grad
-            self.squared_grad_avgs[i] = self.squared_grad_decay * self.squared_grad_avgs[i] + (1 - self.squared_grad_decay) * grad * grad
+            self.squared_grad_avgs[i] = self.squared_grad_decay * self.squared_grad_avgs[i] + (1 - self.squared_grad_decay) * (grad * grad)
 
             if self.amsgrad:
                 self.max_squared_grad_avgs[i] = maximum(self.max_squared_grad_avgs[i], self.squared_grad_avgs[i])
@@ -986,7 +986,7 @@ def bernoulli(input, *, draw=None):
 def dropout_half_draw():
     from numpy.random import rand
 
-    # Consume two draws and read the part that decides the 50% cutoff.
+    #take two draws and read the part that decides the 50% cutoff
     first_draw = rand(2)[0]
     return int(first_draw * 16) % 2
 
@@ -1050,8 +1050,8 @@ def split_heads(batches, head_dim):
 def join_heads(batches):
     tokens_first = transpose(batches, (0, 2, 1, 3))
     return [
-        [[value for head in token for value in head] for token in batch]
-        for batch in tokens_first
+        [[feature for head_vector in token_head_vectors for feature in head_vector] for token_head_vectors in phrase]
+        for phrase in tokens_first
     ]
 
 
@@ -1094,7 +1094,7 @@ class MyMultiHeadAttention(MyModule):
 
     def forward(self, x):
         if len(x[0]) > self.context_length:
-            raise ValueError("input exceeds context_length")
+            raise ValueError("input exceeds context length")
 
         self.keys = split_heads(as_list(self.W_key(x)), self.head_dim)
         self.queries = split_heads(as_list(self.W_query(x)), self.head_dim)
@@ -1102,8 +1102,8 @@ class MyMultiHeadAttention(MyModule):
 
         scores = matmul(self.queries, transpose_last_two(self.keys))
         self.probabilities = [
-            [[causal_softmax(row, i, self.scale) for i, row in enumerate(head)] for head in batch]
-            for batch in scores
+            [[causal_softmax(token_scores, token_index, self.scale) for token_index, token_scores in enumerate(head_scores)] for head_scores in phrase_scores]
+            for phrase_scores in scores
         ]
 
         self.attention_weights = as_list(self.dropout(self.probabilities))

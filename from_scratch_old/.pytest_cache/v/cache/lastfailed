@@ -1,0 +1,12 @@
+{
+  "from_scratch/from_scratch.py::test_member[numpy.random.randint]": true,
+  "from_scratch/from_scratch.py::test_member[numpy.numpy]": true,
+  "from_scratch/from_scratch.py::test_member[raschka.gpt.MultiHeadAttention]": true,
+  "from_scratch/from_scratch.py::test_member[numpy.full]": true,
+  "from_scratch/from_scratch.py::test_member[numpy.ones]": true,
+  "from_scratch/from_scratch.py::test_member[numpy.ravel]": true,
+  "from_scratch/from_scratch.py::test_member[numpy.reshape]": true,
+  "from_scratch/from_scratch.py::test_member[numpy.triu]": true,
+  "from_scratch/from_scratch.py::test_member[numpy.where]": true,
+  "from_scratch/from_scratch.py::test_member[]": true
+}

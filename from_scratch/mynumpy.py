@@ -303,6 +303,24 @@ def power(x1, x2, dtype = None):
 
     return result
 
+@from_scratch('numpy.pow')
+def pow(x1, x2, dtype = None):
+    x1, x2 = broadcast_arrays(x1, x2)
+    def power_element(x, y):
+        result = x ** y
+
+        if isinstance(result, complex) and dtype is None:
+            return float("nan")
+
+        return result
+
+    result = elementwise_binary(x1, x2, power_element)
+
+    if dtype is not None:
+        result = conv_dtype(result, dtype)
+
+    return result
+
 @from_scratch('numpy.add')
 def add(a, b):
     a, b = broadcast_arrays(a, b)
@@ -633,33 +651,26 @@ class MyLinear(MyModule):
 
     
     def backward(self, d_out):
-        from numpy import matmul, transpose, sum
-
-        ndims = len(shape(as_list(d_out)))
-        d_input = matmul(d_out, self.weight.data)
-
-        if ndims == 1:
-            d_weight = [[dy * x for x in self.input] for dy in d_out]
-
-        else:
-            axes = list(range(ndims))
-            axes[-1], axes[-2] = (axes[-2], axes[-1])
-
-            d_out_T = transpose(d_out, axes=tuple(axes))
-            d_weight = matmul(d_out_T, self.input)
-            d_weight = sum(d_weight, axis=tuple(range(ndims - 2)))
-
-        self.weight.backward(d_weight)
-
-        if self.bias is not None:
-            if ndims == 1:
-                d_bias = d_out
-            else:
-                d_bias = sum(d_out, axis=tuple(range(ndims - 1)))
-            self.bias.backward(d_bias)
-
-        return d_input
-
+            from numpy import matmul, reshape, shape, transpose
+    
+            d_input = matmul(d_out, self.weight.data)
+    
+            out_features, in_features = shape(self.weight.data)
+            num_rows = 1
+            for dim in shape(d_out)[:-1]:
+                num_rows *= dim
+    
+            input_rows = reshape(self.input, (num_rows, in_features))
+            output_grad_rows = reshape(d_out, (num_rows, out_features))
+    
+            d_weight = matmul(transpose(output_grad_rows), input_rows)
+            self.weight.backward(d_weight)
+    
+            if self.bias is not None:
+                d_bias = matmul([[1] * num_rows], output_grad_rows)[0]
+                self.bias.backward(d_bias)
+    
+            return d_input
 
 
 @from_scratch('torch.nn.Sequential')
@@ -842,22 +853,48 @@ class MySoftmax(MyModule):
     def __repr__(self):
         return f"Softmax(dim={self.dim})"
 
+    def _sum_keepdims(self, x):
+        from numpy import matmul, reshape, shape
+
+        dims = shape(x)
+
+        if self.dim is None:
+            width = 1
+            for size in dims:
+                width *= size
+
+            matrix_shape = (width, 1)
+            result_shape = (1,) * len(dims)
+        else:
+            axis = self.dim % len(dims)
+            width = dims[axis]
+
+            trailing_size = 1
+            for size in dims[axis + 1:]:
+                trailing_size *= size
+
+            matrix_shape = (*dims[:axis], width, trailing_size)
+            result_shape = (*dims[:axis], 1, *dims[axis + 1:])
+
+        matrix = reshape(x, matrix_shape)
+        total = matmul([[1] * width], matrix)
+        return reshape(total, result_shape)
+
     def forward(self, x):
-        from numpy import exp, sum
+        from numpy import divide, exp
 
         exponentials = exp(x)
-        denominator = sum(exponentials, axis=self.dim, keepdims=True)
-        self.output = exponentials / denominator
-
+        denominator = self._sum_keepdims(exponentials)
+        self.output = divide(exponentials, denominator)
         return self.output
 
     def backward(self, d_out):
-        from numpy import sum
+        from numpy import multiply, subtract
 
-        weighted_grad_sum = sum(d_out * self.output, axis=self.dim, keepdims=True)
-        d_input = self.output * (d_out - weighted_grad_sum)
-        return d_input
-
+        weighted = multiply(d_out, self.output)
+        weighted_sum = self._sum_keepdims(weighted)
+        return multiply(self.output, subtract(d_out, weighted_sum))
+    
 @from_scratch('torch.nn.CrossEntropyLoss')
 class MyCrossEntropyLoss(MyLoss):
     def __repr__(self):
@@ -960,49 +997,23 @@ class MySoftmaxRegression(MyModule):
     def parameters(self):
         return self.linear.parameters()
 
-def as_list(values):
-    return values.tolist() if hasattr(values, "tolist") else values
 
 @from_scratch("torch.bernoulli")
-def bernoulli(input, *, draw=None):
+def bernoulli(input):
+    from numpy import shape
     from numpy.random import rand
 
-    if draw is None:
-        def draw():
-            return rand(1)[0]
-
-    def sample(probability):
-        if isinstance(probability, list):
-            return [sample(value) for value in probability]
-        
-        if not 0 <= probability <= 1:
-            raise ValueError("probabilities must be between 0 and 1")
-        
-        return float(draw() < probability)
-
-    return sample(as_list(input))
-
-
-def dropout_half_draw():
-    from numpy.random import rand
-
-    #take two draws and read the part that decides the 50% cutoff
-    first_draw = rand(2)[0]
-    return int(first_draw * 16) % 2
-
+    draws = rand(*shape(input))
+    return (draws < input) * 1.0
 
 @from_scratch("torch.nn.Dropout")
 class MyDropout(MyModule):
-    def __init__(self, p=0.5, inplace=False):
+    def __init__(self, p=0.5):
         if not 0 <= p <= 1:
             raise ValueError("p must be between 0 and 1")
         self.p = p
-        self.inplace = inplace
         self.training = True
         self.scaled_mask = None
-
-    def __repr__(self):
-        return f"Dropout(p={self.p}, inplace={self.inplace})"
 
     def train(self, mode=True):
         self.training = mode
@@ -1012,124 +1023,327 @@ class MyDropout(MyModule):
         return self.train(False)
 
     def forward(self, x):
+        from numpy import shape, broadcast_to
+        from torch import bernoulli
+
         self.scaled_mask = None
         if not self.training or MyModule.model_eval or self.p == 0:
             return x
-
-        values = as_list(x)
 
         if self.p == 1:
             self.scaled_mask = 0.0
         else:
             keep_probability = 1 - self.p
-            probabilities = broadcast_to(keep_probability, shape(values))
-            draw = dropout_half_draw if self.p == 0.5 else None
-            mask = as_list(bernoulli(probabilities, draw=draw))
-            self.scaled_mask = multiply(mask, 1 / keep_probability)
+            probabilities = broadcast_to(keep_probability, shape(x))
+            self.scaled_mask = bernoulli(probabilities) / keep_probability
 
-        output = multiply(values, self.scaled_mask)
-        if self.inplace:
-            x[:] = output
-            return x
-        return output
+        return x * self.scaled_mask
 
     def backward(self, d_out):
         if self.scaled_mask is None:
             return d_out
-        return multiply(as_list(d_out), self.scaled_mask)
+        return d_out * self.scaled_mask
 
+@from_scratch("numpy.where")
+def where(condition, x, y):
+    from numpy import broadcast_arrays
 
-def split_heads(batches, head_dim):
-    tokens_first = [
-        [[token[start:start + head_dim] for start in range(0, len(token), head_dim)] for token in batch]
-        for batch in batches
-    ]
-    return transpose(tokens_first, (0, 2, 1, 3))
+    condition, x, y = broadcast_arrays(condition, x, y)
+    def select(mask, if_true, if_false):
+        if isinstance(mask, list):
+            result = []
+            for flag, true_value, false_value in zip(mask, if_true, if_false):
+                result.append(select(flag, true_value, false_value))
+            return result
 
+        if mask:
+            return if_true
+        return if_false
 
-def join_heads(batches):
-    tokens_first = transpose(batches, (0, 2, 1, 3))
-    return [
-        [[feature for head_vector in token_head_vectors for feature in head_vector] for token_head_vectors in phrase]
-        for phrase in tokens_first
-    ]
+    return select(condition, x, y)
 
+@from_scratch("numpy.ravel")
+def ravel(x):
+    if not isinstance(x, (list, tuple)):
+        return [x]
 
-def transpose_last_two(values):
-    return transpose(values, (0, 1, 3, 2))
+    result = []
+    for item in x:
+        result.extend(ravel(item))
+    return result
 
+@from_scratch("numpy.reshape")
+def reshape(x, shape):
+    from numpy import ravel
 
-def causal_softmax(row, token_index, scale):
-    allowed_scores = row[:token_index + 1]
-    largest = max(allowed_scores)
-    exponentials = [math.exp((score - largest) * scale) for score in allowed_scores]
-    total = math.fsum(exponentials)
-    return [value / total for value in exponentials] + [0.0] * (len(row) - len(allowed_scores))
+    def product(dims):
+        total = 1
+        for dim in dims:
+            total *= dim
+        return total
 
+    if isinstance(shape, int):
+        shape = (shape,)
+    else:
+        shape = tuple(shape)
 
-def softmax_row_backward(probabilities, gradients, scale):
-    weighted_grad_sum = math.fsum(prob * grad for prob, grad in zip(probabilities, gradients))
-    return [prob * (grad - weighted_grad_sum) * scale for prob, grad in zip(probabilities, gradients)]
+    flat = ravel(x)
+    if any(dim < 0 for dim in shape) or len(flat) != product(shape):
+        raise ValueError("cannot reshape to the requested shape")
+
+    def build(values, dims):
+        if not dims:
+            return values[0]
+
+        chunk_size = product(dims[1:])
+        return [build(values[i * chunk_size : (i + 1) * chunk_size], dims[1:]) for i in range(dims[0])]
+
+    return build(flat, shape)
 
 
 @from_scratch("raschka.gpt.MultiHeadAttention")
 class MyMultiHeadAttention(MyModule):
     def __init__(self, d_in, d_out, context_length, dropout, num_heads, qkv_bias=False):
+
         if num_heads <= 0 or d_out <= 0 or d_out % num_heads != 0:
             raise ValueError("d_out must be positive and divisible by num_heads")
 
+        self.d_out = d_out
         self.context_length = context_length
+        self.num_heads = num_heads
         self.head_dim = d_out // num_heads
-        self.scale = 1 / math.sqrt(self.head_dim)
+        self.scale = self.head_dim ** -0.5
 
         self.W_query = MyLinear(d_in, d_out, bias=qkv_bias)
         self.W_key = MyLinear(d_in, d_out, bias=qkv_bias)
         self.W_value = MyLinear(d_in, d_out, bias=qkv_bias)
         self.out_proj = MyLinear(d_out, d_out)
+
+        self.softmax = MySoftmax(dim=-1)
         self.dropout = MyDropout(dropout)
+        self.mask = []
+        for row in range(context_length):
+            mask_row = []
+            for col in range(context_length):
+                is_future = col > row
+                mask_row.append(is_future)
+            self.mask.append(mask_row)
 
     def parameters(self):
         layers = (self.W_query, self.W_key, self.W_value, self.out_proj)
         return [param for layer in layers for param in layer.parameters()]
 
     def forward(self, x):
-        if len(x[0]) > self.context_length:
+        from numpy import matmul, multiply, reshape, shape, transpose, where
+
+        b, num_tokens, _ = shape(x)
+        if num_tokens > self.context_length:
             raise ValueError("input exceeds context length")
 
-        self.keys = split_heads(as_list(self.W_key(x)), self.head_dim)
-        self.queries = split_heads(as_list(self.W_query(x)), self.head_dim)
-        self.values = split_heads(as_list(self.W_value(x)), self.head_dim)
+        keys = self.W_key(x)
+        queries = self.W_query(x)
+        values = self.W_value(x)
 
-        scores = matmul(self.queries, transpose_last_two(self.keys))
-        self.probabilities = [
-            [[causal_softmax(token_scores, token_index, self.scale) for token_index, token_scores in enumerate(head_scores)] for head_scores in phrase_scores]
-            for phrase_scores in scores
-        ]
+        # (batch, tokens, d_out) -> (batch, tokens, heads, head_dim)
+        head_shape = (b, num_tokens, self.num_heads, self.head_dim)
+        keys = reshape(keys, head_shape)
+        queries = reshape(queries, head_shape)
+        values = reshape(values, head_shape)
 
-        self.attention_weights = as_list(self.dropout(self.probabilities))
-        context = matmul(self.attention_weights, self.values)
-        return self.out_proj(join_heads(context))
+        # (batch, tokens, heads, head_dim) -> (batch, heads, tokens, head_dim)
+        self.keys = transpose(keys, (0, 2, 1, 3))
+        self.queries = transpose(queries, (0, 2, 1, 3))
+        self.values = transpose(values, (0, 2, 1, 3))
+
+        # One score per query/key pair in each head.
+        attn_scores = matmul(self.queries, transpose(self.keys, (0, 1, 3, 2)))
+
+        # True marks future keys. Their scores become -inf.
+        mask_bool = [row[:num_tokens] for row in self.mask[:num_tokens]]
+        attn_scores = where(mask_bool, float("-inf"), attn_scores)
+
+        scaled_scores = multiply(attn_scores, self.scale)
+        self.probabilities = self.softmax(scaled_scores)
+        self.attention_weights = self.dropout(self.probabilities)
+
+        context_vec = matmul(self.attention_weights, self.values)
+        context_vec = transpose(context_vec, (0, 2, 1, 3))
+
+        # (batch, tokens, heads, head_dim) -> (batch, tokens, d_out)
+        context_vec = reshape(context_vec, (b, num_tokens, self.d_out))
+        return self.out_proj(context_vec)
 
     def backward(self, d_out):
-        d_context = split_heads(as_list(self.out_proj.backward(d_out)), self.head_dim)
+        from numpy import add, matmul, multiply, reshape, shape, transpose
 
-        d_weights = matmul(d_context, transpose_last_two(self.values))
-        d_values = matmul(transpose_last_two(self.attention_weights), d_context)
-        d_probabilities = as_list(self.dropout.backward(d_weights))
+        d_context = self.out_proj.backward(d_out)
+        batch_size, num_tokens, _ = shape(d_context)
 
-        d_scores = [
-            [
-                [softmax_row_backward(probs, grads, self.scale) for probs, grads in zip(head_probs, head_grads)]
-                for head_probs, head_grads in zip(batch_probs, batch_grads)
-            ]
-            for batch_probs, batch_grads in zip(self.probabilities, d_probabilities)
-        ]
+        # (batch, tokens, d_out) -> (batch, heads, tokens, head_dim)
+        head_shape = (batch_size, num_tokens, self.num_heads, self.head_dim)
+        d_context = reshape(d_context, head_shape)
+        d_context = transpose(d_context, (0, 2, 1, 3))
 
+        # Backprop through context = attention_weights @ values.
+        d_weights = matmul(d_context, transpose(self.values, (0, 1, 3, 2)))
+        d_values = matmul(
+            transpose(self.attention_weights, (0, 1, 3, 2)), d_context
+        )
+
+        d_probabilities = self.dropout.backward(d_weights)
+        d_scores = multiply(self.softmax.backward(d_probabilities), self.scale)
+
+        # Backprop through scores = queries @ keys_t.
         d_queries = matmul(d_scores, self.keys)
-        d_keys = matmul(transpose_last_two(d_scores), self.queries)
+        d_keys = matmul(transpose(d_scores, (0, 1, 3, 2)), self.queries)
 
-        d_x_query = as_list(self.W_query.backward(join_heads(d_queries)))
-        d_x_key = as_list(self.W_key.backward(join_heads(d_keys)))
-        d_x_value = as_list(self.W_value.backward(join_heads(d_values)))
+        # (batch, heads, tokens, head_dim) -> (batch, tokens, d_out)
+        projection_shape = (batch_size, num_tokens, self.d_out)
+        d_queries = reshape(transpose(d_queries, (0, 2, 1, 3)), projection_shape)
+        d_keys = reshape(transpose(d_keys, (0, 2, 1, 3)), projection_shape)
+        d_values = reshape(transpose(d_values, (0, 2, 1, 3)), projection_shape)
+
+        d_x_query = self.W_query.backward(d_queries)
+        d_x_key = self.W_key.backward(d_keys)
+        d_x_value = self.W_value.backward(d_values)
 
         return add(add(d_x_query, d_x_key), d_x_value)
+
+@from_scratch("numpy.tanh")
+def tanh(x, out=None):
+    from math import copysign, exp, expm1, tan
+    from numpy import shape
+
+    def calculate(value):
+        if isinstance(value, (list, tuple)):
+            return [calculate(item) for item in value]
+
+        if isinstance(value, complex) and value.real == 0:
+            return 1j * tan(value.imag)
+
+        exponent = -2 * abs(value)
+        return copysign(-expm1(exponent) / (1 + exp(exponent)), value)
+
+    result = calculate(x)
+    if out is None:
+        return result
+
+    if shape(result) != shape(out):
+        raise ValueError("output shape does not match the result")
+
+    out[:] = result
+    return out
+
+@from_scratch("numpy.random.randn")
+def randn(*shape):
+    from random import gauss
+
+    for dim in shape:
+        if dim < 0:
+            raise ValueError("negative dimensions are not allowed")
+
+    def build(dims):
+        if not dims:
+            return gauss(0.0, 1.0)
+
+        return [build(dims[1:]) for _ in range(dims[0])]
+
+    return build(shape)
+
+@from_scratch("raschka.gpt.GELU")
+class MyGELU(MyModule):
+    def __init__(self):
+        from math import pi
+
+        self.scale = (2 / pi) ** 0.5
+
+    def forward(self, x):
+        from numpy import tanh
+
+        self.x = x
+        self.t = tanh(self.scale * (x + 0.044715 * x ** 3))
+        return 0.5 * x * (1 + self.t)
+
+    def backward(self, d_out):
+        x = self.x
+        t = self.t
+
+        d_inner = self.scale * (1 + 3 * 0.044715 * (x * x))
+        d_tanh = (1 - t * t) * d_inner
+        return d_out * 0.5 * (1 + t + x * d_tanh)
+
+
+
+@from_scratch("raschka.gpt.FeedForward")
+class MyFeedForward(MyModule):
+    def __init__(self, cfg):
+        emb_dim = cfg["emb_dim"]
+        hidden_dim = 4 * emb_dim
+
+        self.layers = MySequential(
+            MyLinear(emb_dim, hidden_dim),
+            MyGELU(),
+            MyLinear(hidden_dim, emb_dim),
+        )
+
+    def forward(self, x):
+        return self.layers(x)
+
+    def backward(self, d_out):
+        return self.layers.backward(d_out)
+
+    def parameters(self):
+        return self.layers.parameters()
+
+@from_scratch("raschka.gpt.LayerNorm")
+class MyLayerNorm(MyModule):
+    def __init__(self, emb_dim):
+        self.eps = 1e-5
+        self.scale = MyParameter([1.0] * emb_dim)
+        self.shift = MyParameter([0.0] * emb_dim)
+
+        # Multiply a row by this column to get its mean.
+        self.mean_column = [[1.0 / emb_dim] for _ in range(emb_dim)]
+
+    def forward(self, x):
+        from numpy import add, divide, matmul, multiply, sqrt, subtract
+
+        mean = matmul(x, self.mean_column)
+        centered = subtract(x, mean)
+        var = matmul(multiply(centered, centered), self.mean_column)
+
+        self.inv_std = divide(1.0, sqrt(add(var, self.eps)))
+        norm_x = multiply(centered, self.inv_std)
+        self.normalized = norm_x
+
+        return add(multiply(self.scale.data, norm_x), self.shift.data)
+    
+    def backward(self, d_out):
+        from numpy import matmul, multiply, reshape, shape, subtract
+
+        dims = shape(d_out)
+        emb_dim = dims[-1]
+        num_rows = 1
+        for dim in dims[:-1]:
+            num_rows *= dim
+
+        # Add each feature's parameter gradients across batches and tokens.
+        row_shape = (num_rows, emb_dim)
+        ones_row = [[1.0] * num_rows]
+        d_scale_rows = reshape(multiply(d_out, self.normalized), row_shape)
+        d_shift_rows = reshape(d_out, row_shape)
+        self.scale.backward(matmul(ones_row, d_scale_rows)[0])
+        self.shift.backward(matmul(ones_row, d_shift_rows)[0])
+
+        d_normalized = multiply(d_out, self.scale.data)
+        mean_grad = matmul(d_normalized, self.mean_column)
+        mean_weighted_grad = matmul(
+            multiply(d_normalized, self.normalized), self.mean_column
+        )
+
+        d_x = subtract(d_normalized, mean_grad)
+        d_x = subtract(d_x, multiply(self.normalized, mean_weighted_grad))
+        return multiply(d_x, self.inv_std)
+
+    def parameters(self):
+        return [self.scale, self.shift]

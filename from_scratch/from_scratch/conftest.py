@@ -1,4 +1,5 @@
 import pytest
+import json
 
 test_results = {}
 
@@ -43,6 +44,31 @@ def pytest_addoption(parser):
         help='Stage for the test'
     )
 
+def autolab_format(test_results):
+    presentation = {'_presentation': 'semantic'}
+    output = {'scores': {}, 'scoreboard': []}
+    stages = {}
+    timing = {}
+    for test_name in test_results.keys():
+        test_result = test_results[test_name]
+        score = test_result['score']
+        stage = test_result['stage']
+        test_name = test_name.split(':')[-1]
+        output['scores'][test_name] = score
+        output['scoreboard'].append(score)
+        d = {'passed': score > 0}
+        if score == 0:
+            d['hint'] = test_result['longrepr']
+        stages.setdefault(stage, {})[test_name] = d
+        timing[test_name] = test_result['duration']
+    output['scoreboard'].append(sum(output['scoreboard']))
+    presentation['stages'] = list(stages.keys()) + ['Timing']
+    for k, v in stages.items():
+        presentation[k] = v
+    presentation['Timing'] = timing
+    return json.dumps(presentation) + '\n' + json.dumps(output)
+
+
 def pytest_configure(config):
     config.addinivalue_line(
         'markers', 'weight(value): assign a weight to the test.'
@@ -50,3 +76,6 @@ def pytest_configure(config):
     config.addinivalue_line(
         'markers', 'stage(name): assign a stage name to the test.'
     )
+
+def pytest_unconfigure(config):
+    print(autolab_format(test_results))

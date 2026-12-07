@@ -10,6 +10,7 @@ import math
 import os
 import sys
 import textwrap
+import time
 import traceback
 from contextlib import contextmanager
 from datetime import datetime
@@ -683,7 +684,7 @@ def numpy_transform_inputs_and_outputs(func):
 class LockedArray(numpy.ndarray):
     allowed_members = [
         'copy', 'tolist', '__getattr__', '__getattribute__', '__getitem__', '__str__', '__repr__', 'view', '__class__',
-        'allowed_members', '__name__', '__array_finalize__', '__new__', '__array_ufunc__'
+        'allowed_members', '__name__', '__array_finalize__', '__new__', '__array_ufunc__', '__array_priority__', '__target_path__'
     ]
 
     def __new__(cls, input_array, *args, **kwargs):
@@ -694,15 +695,31 @@ class LockedArray(numpy.ndarray):
             return
 
     def __getattribute__(self, name):
-        if name not in LockedArray.allowed_members:
-            raise AttributeError(
-                f'{name} is disabled for LockedArray.'
-            )
+        if name not in LockedArray.allowed_members and not name.startswith('__'):
+            member_names = [name]
+            if name == 'T':
+                member_names = ['transpose', 'permute_dims']
+            for member_name in member_names:
+                try:
+                    test_member(f'numpy.{member_name}')
+                    LockedArray.allowed_members.append(name)
+                    LockedArray.allowed_members.append(member_name)
+                    break
+                except:
+                    continue
+            else:
+                raise AttributeError(
+                    f'{name} is disabled for LockedArray.'
+                )
         return super().__getattribute__(name)
 
     def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
         if ufunc.__name__ not in LockedArray.allowed_members:
-            raise TypeError(f'Operation "{ufunc.__name__}" is not allowed on LockedArray.')
+            try:
+                test_member(f'numpy.{ufunc.__name__}')
+                LockedArray.allowed_members.append(ufunc.__name__)
+            except:
+                raise TypeError(f'Operation "{ufunc.__name__}" is not allowed on LockedArray.')
 
         inputs = tuple(numpy.array(x) if isinstance(x, LockedArray) else x for x in inputs)
         if 'out' in kwargs and kwargs['out'] is not None:
@@ -724,39 +741,47 @@ class LockedArray(numpy.ndarray):
     def __repr__(self):
         return numpy.asarray(self).view(numpy.ndarray).__repr__()
 
-class LockedTensor(torch.Tensor):
-    allowed_members = ['detach', 'copy', 'tolist', '__getattr__', '__getattribute__', '__getitem__', '__str__', '__repr__', 'view']
-
-    def __new__(cls, data, *args, **kwargs):
-        base_tensor = torch.tensor(data, *args, **kwargs)
-        return torch.Tensor._make_subclass(cls, base_tensor)
-
-    def __getattribute__(self, name):
-        if name not in LockedTensor.allowed_members:
-            raise AttributeError(
-                f'{name} is disabled for LockedTensor.'
-            )
-        return super().__getattribute__(name)
-
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        if kwargs is None:
-            kwargs = {}
-
-        if func.__name__ not in LockedTensor.allowed_members:
-            raise TypeError(f'Operation "{func.__name__}" is not allowed on LockedTensor.')
-        args = tuple(torch.tensor(x) if isinstance(x, LockedTensor) else x for x in args)
-        if 'out' in kwargs and kwargs['out'] is not None:
-            kwargs['out'] = tuple(torch.tensor(x) if isinstance(x, LockedTensor) else x for x in kwargs['out'])
-
-        results = super().__torch_function__(func, types, args, kwargs)
-        if isinstance(results, tuple):
-            return tuple(LockedTensor(x) for x in results)
-        return LockedTensor(results)
-
-    def __str__(self):
-        return torch.tensor(self).__str__()
-    def __repr__(self):
-        return torch.tensor(self).__repr__()
+# class LockedTensor(torch.Tensor):
+#     allowed_members = ['detach', 'copy', 'tolist', '__getattr__', '__getattribute__', '__getitem__', '__str__', '__repr__', 'view', 'allowed_members']
+#
+#     def __new__(cls, data, *args, **kwargs):
+#         base_tensor = torch.tensor(data, *args, **kwargs)
+#         return torch.Tensor._make_subclass(cls, base_tensor)
+#
+#     def __getattribute__(self, name):
+#         if name not in LockedTensor.allowed_members:
+#             try:
+#                 test_member(f'torch.{name}')
+#                 LockedTensor.allowed_members.append(name)
+#             except:
+#                 raise AttributeError(
+#                     f'{name} is disabled for LockedTensor.'
+#                 )
+#         return super().__getattribute__(name)
+#
+#     def __torch_function__(self, func, types, args=(), kwargs=None):
+#         if kwargs is None:
+#             kwargs = {}
+#
+#         if func.__name__ not in LockedTensor.allowed_members:
+#             try:
+#                 test_member(f'torch.{func.__name__}')
+#                 LockedTensor.allowed_members.append(func.__name__)
+#             except:
+#                 raise TypeError(f'Operation "{func.__name__}" is not allowed on LockedTensor.')
+#         args = tuple(torch.tensor(x) if isinstance(x, LockedTensor) else x for x in args)
+#         if 'out' in kwargs and kwargs['out'] is not None:
+#             kwargs['out'] = tuple(torch.tensor(x) if isinstance(x, LockedTensor) else x for x in kwargs['out'])
+#
+#         results = super().__torch_function__(func, types, args, kwargs)
+#         if isinstance(results, tuple):
+#             return tuple(LockedTensor(x) for x in results)
+#         return LockedTensor(results)
+#
+#     def __str__(self):
+#         return torch.tensor(self).__str__()
+#     def __repr__(self):
+#         return torch.tensor(self).__repr__()
 
 
 def torch_transform_inputs_and_outputs(func):
@@ -1001,6 +1026,10 @@ def pytest_generate_tests(metafunc):
             set([x for x in dir(numpy.ndarray) if not x.startswith('_') and not x.endswith('_')]) &
             set([x for x in dir(numpy) if not x.startswith('_') and not x.endswith('_')])
         ) | set([name for name, obj in numpy.__dict__.items() if isinstance(obj, numpy.ufunc)]))
+        n = len(numpy_members)
+        # numpy_members = numpy_members[-3:-2]
+        # for some reason 'var' is needed to be allowed early or else the random dropout doesn't work (!?)
+        # numpy_members = ['var']
         for ufunc in numpy_members:
             try:
                 print(f'Checking prerequisite: numpy.{ufunc}')
@@ -1009,17 +1038,18 @@ def pytest_generate_tests(metafunc):
             except:
                 print(f'Failed numpy.{ufunc}')
 
-        torch_members = sorted(
-            set([x for x in dir(torch.Tensor) if not x.startswith('_') and not x.endswith('_')]) &
-            set([x for x in dir(torch) if not x.startswith('_') and not x.endswith('_')])
-        )
-        for func in torch_members:
-            try:
-                print(f'Checking prerequisite: torch.{func}')
-                test_member('torch.' + func)
-                LockedTensor.allowed_members.append(func)
-            except:
-                print(f'Failed torch.{func}')
+        # # without this Dropout produces incorrect random
+        # torch_members = sorted(
+        #     set([x for x in dir(torch.Tensor) if not x.startswith('_') and not x.endswith('_')]) &
+        #     set([x for x in dir(torch) if not x.startswith('_') and not x.endswith('_')])
+        # )
+        # for func in torch_members:
+        #     try:
+        #         print(f'Checking prerequisite: torch.{func}')
+        #         test_member('torch.' + func)
+        #         LockedTensor.allowed_members.append(func)
+        #     except:
+        #         print(f'Failed torch.{func}')
 
         # handle special cases for numpy
         for name, target in [('transpose', 'T'), ('permute_dims', 'T')]:
@@ -1030,14 +1060,14 @@ def pytest_generate_tests(metafunc):
             except:
                 print(f'Failed numpy.{target}')
 
-        # handle special cases for torch
-        for name, target in [('transpose', 'T')]:
-            try:
-                print(f'Checking prerequisite: torch.{target}')
-                test_member(f'numpy.{name}')
-                LockedTensor.allowed_members.append(target)
-            except:
-                print(f'Failed torch.{target}')
+        # # handle special cases for torch
+        # for name, target in [('transpose', 'T')]:
+        #     try:
+        #         print(f'Checking prerequisite: torch.{target}')
+        #         test_member(f'torch.{name}')
+        #         LockedTensor.allowed_members.append(target)
+        #     except:
+        #         print(f'Failed torch.{target}')
 
         args = metafunc.config.invocation_params.args
         stage = None
@@ -1377,6 +1407,8 @@ def matches(actual, expected, expecting_exception=False):
     if len(actual) != len(expected):
         return -1
 
+    assert len(actual) == len(expected)
+
     for ai, bi in zip(actual, expected):
         results.append(compare(ai, bi))
     if any([r < 0 for r in results]):
@@ -1450,7 +1482,7 @@ def is_class(member_path):
 @memoize
 def check_member(member_path):
     print(f'Checking member {member_path}')
-    if member_path == 'raschka.gpt_train.main':
+    if member_path == 'numpy.ravel':
         pass
 
     if not is_allowed(member_path) and not is_dtype(member_path):
@@ -1503,6 +1535,8 @@ def test_member(test_member_path):
     # TODO: make sure no imports outside function calls.
     # TODO: mock all ndarray methods except those associated with passed tests
     print(f'\n<Testing {test_member_path}>')
+    if test_member_path in ('numpy.ravel',):
+        pass
     with under_test(test_member_path):
         check_member(test_member_path)
     print(f'\n</Testing {test_member_path}>')

@@ -372,6 +372,11 @@ class GPTModel(nn.Module):
     >>> input = torch.randint(0, cfg['vocab_size'], (2, cfg['context_length']))
     >>> list(module.parameters())
     >>> output = module(input)
+    >>> d_out = torch.randn(output.size())
+    >>> if hasattr(module, '__target_path__'):
+    ...     module.backward(d_out)
+    ... else:
+    ...     (d_out * output).sum().backward()
     >>> [p.grad for p in module.parameters()]
     """
     def __init__(self, cfg):
